@@ -38,6 +38,14 @@ fn main() {
 }
 ```
 
+## License
+
+Licensed under the [Apache License, Version 2.0](https://github.com/oxc-project/json-strip-comments/blob/main/LICENSE).
+
+* Copyright © 2024-present VoidZero Inc. & Contributors
+* Copyright © 2023 Devon Govett & Parcel contributors (Parcel fork)
+* Copyright © 2019-2023 Thayne McCombs & Contributors (original `json-comments-rs`)
+
 # [Sponsored By](https://oxc.rs/sponsor)
 
 <p align="center">
