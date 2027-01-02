@@ -27,10 +27,16 @@
 
 use std::io::{ErrorKind, Read, Result};
 
+#[cfg(target_arch = "x86_64")]
+mod block;
+
 #[derive(Eq, PartialEq, Copy, Clone, Debug)]
 #[repr(u8)]
 enum State {
     Top,
+    /// Like [`Top`], where a scan of whole blocks is worth a try. Only used within [`strip_buf`].
+    #[cfg(target_arch = "x86_64")]
+    TopScan,
     InString,
     StringEscape,
     InComment,
@@ -39,6 +45,8 @@ enum State {
     InLineComment,
 }
 
+#[cfg(target_arch = "x86_64")]
+use State::TopScan;
 use State::{
     InBlockComment, InComment, InLineComment, InString, MaybeCommentEnd, StringEscape, Top,
 };
@@ -150,15 +158,42 @@ pub fn strip_slice(s: &mut [u8]) -> Result<()> {
     strip_buf(&mut Top, s)
 }
 
-/// Bytes that end a run of [`Top`] state bytes.
-static TOP_SPECIAL: [bool; 256] = {
-    let mut table = [false; 256];
-    table[b'"' as usize] = true;
-    table[b'/' as usize] = true;
-    table[b'#' as usize] = true;
-    table[b',' as usize] = true;
-    table
+/// Flag in [`BYTES`]: ends a run of [`Top`] state bytes.
+const SPECIAL: u8 = 1;
+/// Flag in [`BYTES`]: the same bytes as [`u8::is_ascii_whitespace`]. Looking them up keeps the
+/// compiler from merging the loop that skips them with the `match` after it, which is slower.
+const WHITESPACE: u8 = 2;
+
+/// The flags of each byte. A short input has to load all it uses into the cache first: with one
+/// table for both flags, aligned to the cache lines, that is two lines for all of ASCII.
+#[repr(align(64))]
+struct Bytes([u8; 256]);
+
+static BYTES: Bytes = {
+    let mut table = [0; 256];
+    table[b'"' as usize] = SPECIAL;
+    table[b'/' as usize] = SPECIAL;
+    table[b'#' as usize] = SPECIAL;
+    table[b',' as usize] = SPECIAL;
+    table[b' ' as usize] = WHITESPACE;
+    table[b'\t' as usize] = WHITESPACE;
+    table[b'\n' as usize] = WHITESPACE;
+    table[b'\x0C' as usize] = WHITESPACE;
+    table[b'\r' as usize] = WHITESPACE;
+    Bytes(table)
 };
+
+/// Whether a comment starts within 16 bytes, before any string or comma. Scanning a block is not
+/// worth it for the few bytes before it.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn is_near_comment(buf: &[u8], mut i: usize) -> bool {
+    let end = buf.len().min(i + 16);
+    while i < end && BYTES.0[buf[i] as usize] & SPECIAL == 0 {
+        i += 1;
+    }
+    matches!(buf.get(i), Some(b'/' | b'#'))
+}
 
 fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
     let len = buf.len();
@@ -167,12 +202,36 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
     // Position of a comma that is followed only by whitespace and comments so far.
     // It is blanked out if the next significant byte is `}` or `]`.
     let mut pending_comma: Option<usize> = None;
+    // The bytes before this position are not for the block scan. After a comment there often is
+    // another one, and the scan is only faster if it gets past a whole block.
+    #[cfg(target_arch = "x86_64")]
+    let mut scan_from = 0;
+
+    #[cfg(target_arch = "x86_64")]
+    if s == Top {
+        s = TopScan;
+    }
 
     while i < len {
         match s {
+            #[cfg(target_arch = "x86_64")]
+            TopScan if is_near_comment(buf, i) => {
+                s = Top;
+                scan_from = i + block::SIZE;
+            }
+            #[cfg(target_arch = "x86_64")]
+            TopScan => {
+                let stop = block::scan(buf, i, pending_comma);
+                i = stop.position;
+                s = stop.state;
+                pending_comma = stop.pending_comma;
+                if stop.pause {
+                    scan_from = i + block::SIZE;
+                }
+            }
             Top => {
                 if let Some(comma) = pending_comma {
-                    while i < len && buf[i].is_ascii_whitespace() {
+                    while i < len && BYTES.0[buf[i] as usize] & WHITESPACE != 0 {
                         i += 1;
                     }
                     if i == len {
@@ -195,23 +254,42 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
                         _ => pending_comma = None,
                     }
                 }
-                while i < len && !TOP_SPECIAL[buf[i] as usize] {
+                while i < len && BYTES.0[buf[i] as usize] & SPECIAL == 0 {
                     i += 1;
                 }
                 if i == len {
                     break;
                 }
                 match buf[i] {
-                    b'"' => s = InString,
+                    b'"' => {
+                        s = InString;
+                        // Most strings are shorter than what it takes to call `memchr2`.
+                        #[cfg(target_arch = "x86_64")]
+                        if let Some(end) = block::short_string_end(buf, i) {
+                            i = end;
+                            s = Top;
+                        }
+                    }
                     b'/' => {
                         buf[i] = b' ';
                         s = InComment;
+                        if let Some(next @ (b'/' | b'*')) = buf.get(i + 1).copied() {
+                            i += 1;
+                            buf[i] = b' ';
+                            s = if next == b'/' { InLineComment } else { InBlockComment };
+                        }
                     }
                     b'#' => {
                         buf[i] = b' ';
                         s = InLineComment;
                     }
-                    _ => pending_comma = Some(i),
+                    _ => {
+                        pending_comma = Some(i);
+                        #[cfg(target_arch = "x86_64")]
+                        if i >= scan_from {
+                            s = TopScan;
+                        }
+                    }
                 }
                 i += 1;
             }
@@ -239,21 +317,43 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
                 buf[i] = b' ';
                 i += 1;
             }
-            InBlockComment => match memchr::memchr(b'*', &buf[i..]) {
-                Some(offset) => {
-                    let end = i + offset;
-                    buf[i..=end].fill(b' ');
-                    i = end + 1;
-                    s = MaybeCommentEnd;
+            InBlockComment => {
+                // Look for the slash of the end: many comments have a `*` in each line.
+                let start = i;
+                s = loop {
+                    match memchr::memchr(b'/', &buf[i..]) {
+                        Some(offset) => {
+                            i += offset + 1;
+                            if offset > 0 && buf[i - 2] == b'*' {
+                                break Top;
+                            }
+                            // Do not start a search for each slash of a line of them.
+                            while i < len && buf[i] == b'/' {
+                                i += 1;
+                            }
+                        }
+                        None => {
+                            let ends_in_star = i < len && buf[len - 1] == b'*';
+                            i = len;
+                            break if ends_in_star { MaybeCommentEnd } else { InBlockComment };
+                        }
+                    }
+                };
+                buf[start..i].fill(b' ');
+                #[cfg(target_arch = "x86_64")]
+                {
+                    scan_from = i + block::SIZE;
                 }
-                None => {
-                    buf[i..].fill(b' ');
-                    i = len;
-                }
-            },
+            }
             MaybeCommentEnd => {
                 s = match buf[i] {
-                    b'/' => Top,
+                    b'/' => {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            scan_from = i + block::SIZE;
+                        }
+                        Top
+                    }
                     b'*' => MaybeCommentEnd,
                     _ => InBlockComment,
                 };
@@ -267,6 +367,10 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
                     // The newline itself is kept and handled in `Top`.
                     i = end;
                     s = Top;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        scan_from = i + block::SIZE;
+                    }
                 }
                 None => {
                     buf[i..].fill(b' ');
@@ -276,6 +380,10 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if s == TopScan {
+        s = Top;
+    }
     *state = s;
     Ok(())
 }
