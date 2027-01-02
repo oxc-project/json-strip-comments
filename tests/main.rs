@@ -595,3 +595,159 @@ fn escape_at_chunk_boundary() {
     StripComments::new(OneByte(json.as_bytes())).read_to_string(&mut out).unwrap();
     assert_eq!(out, r#"{"a\"//": 1        }"#);
 }
+
+/// What `strip` does, one byte at a time.
+fn strip_by_byte(json: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = json.to_vec();
+    let mut comma = None;
+    let mut i = 0;
+    while i < out.len() {
+        match out[i] {
+            b'"' => {
+                comma = None;
+                i += 1;
+                while i < out.len() && out[i] != b'"' {
+                    i += if out[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' | b'#' => {
+                let start = i;
+                let block = match (out[i], out.get(i + 1)) {
+                    (b'#', _) | (_, Some(b'/')) => false,
+                    (_, Some(b'*')) => true,
+                    (_, next) => {
+                        let ok = next.is_none();
+                        out[i] = b' ';
+                        return (out, ok);
+                    }
+                };
+                let rest = &json[i..];
+                let length = if block {
+                    rest[2..].windows(2).position(|w| w == b"*/").map(|at| at + 4)
+                } else {
+                    rest.iter().position(|&b| b == b'\n')
+                };
+                i = length.map_or(out.len(), |length| i + length);
+                out[start..i].fill(b' ');
+                continue;
+            }
+            b',' => comma = if comma.is_some() { None } else { Some(i) },
+            b'}' | b']' => {
+                if let Some(comma) = comma.take() {
+                    out[comma] = b' ';
+                }
+            }
+            byte if byte.is_ascii_whitespace() => {}
+            _ => comma = None,
+        }
+        i += 1;
+    }
+    (out, true)
+}
+
+fn assert_same_as_by_byte(json: &[u8]) {
+    let mut out = json.to_vec();
+    let ok = strip_slice(&mut out).is_ok();
+    let (expected, expected_ok) = strip_by_byte(json);
+    assert_eq!(out, expected, "{:?}", String::from_utf8_lossy(json));
+    assert_eq!(ok, expected_ok, "{:?}", String::from_utf8_lossy(json));
+}
+
+// Blocks of 64 bytes are scanned at once: move everything over their borders.
+#[test]
+fn all_offsets_in_a_block() {
+    let parts: [&[u8]; 22] = [
+        b"[1,]",
+        b"[1, \n\t\r\x0C ]",
+        b"[1,,]",
+        b"[1,,,]",
+        b"[1,\x01]",
+        b"[1,\x0B]",
+        b"[1,/* , */]",
+        b"[1,/***/ /**/]",
+        b"[1,/* \" */ \"/*\",]",
+        b"[1,/*//a//*/ ]",
+        b"[1,/*/*/ ]",
+        b"[1,// ]\n]",
+        b"[1,# ]\n/**/ ]",
+        b"[1 /x,]",
+        br#"["\\",]"#,
+        br#"["\\\"",]"#,
+        br#"[\"",]",]"#,
+        br#"{"a": ",]", "b": "//",}"#,
+        b"[1,]/x,]",
+        b"[1,]\"open",
+        b"[1,] /* open",
+        "[\"世界\",]".as_bytes(),
+    ];
+    for part in parts {
+        for before in 0..140 {
+            for after in [0, 1, 50, 70, 130] {
+                for (open, fill, close) in [("", b' ', ""), ("\"", b'x', "\""), ("\"", b'\\', "\"")]
+                {
+                    let mut json = open.as_bytes().to_vec();
+                    json.resize(json.len() + before, fill);
+                    json.extend_from_slice(close.as_bytes());
+                    json.extend_from_slice(part);
+                    json.resize(json.len() + after, b' ');
+                    json.extend_from_slice(b"]");
+                    assert_same_as_by_byte(&json);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_whitespace_after_comma() {
+    for length in [60, 64, 128, 1000] {
+        for byte in [" ", "\n", "\x01", "\x0B"] {
+            let space = " ".repeat(length);
+            assert_same_as_by_byte(format!("[1,{space}{byte}{space}]").as_bytes());
+            assert_same_as_by_byte(format!("[1,{space}{byte}{space}/* */]").as_bytes());
+        }
+    }
+}
+
+#[test]
+fn random_input() {
+    let parts: [&str; 24] = [
+        "\"",
+        "\"",
+        "\"a\"",
+        "\"key\": ",
+        "\\",
+        "\\\"",
+        ",",
+        ",",
+        ",\n    ",
+        "]",
+        "}",
+        "[",
+        "{",
+        "/",
+        "//",
+        "/*",
+        "*/",
+        "#",
+        "\n",
+        " ",
+        "\t",
+        "\x01",
+        "1",
+        "a long run of other bytes ",
+    ];
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as usize % below
+    };
+    for _ in 0..20_000 {
+        // With fewer kinds of parts, comments and errors do not end every input early.
+        let kinds: Vec<&str> = (0..=next(8)).map(|_| parts[next(parts.len())]).collect();
+        let json: String = (0..next(120)).map(|_| kinds[next(kinds.len())]).collect();
+        assert_same_as_by_byte(json.as_bytes());
+    }
+}
