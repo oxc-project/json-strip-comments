@@ -9,6 +9,7 @@ on:
     paths:
       - '**/*.rs'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - '.github/workflows/benchmark.yml'
   push:
     branches:
@@ -16,6 +17,7 @@ on:
     paths:
       - '**/*.rs'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - '.github/workflows/benchmark.yml'
 
 concurrency:
@@ -48,7 +50,7 @@ jobs:
           { echo 'benches<<EOF'; echo "$benches"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
 
       - name: Measure with Seabed
-        uses: oxc-project/seabed/actions/criterion@e5cf7b2bdb10e717f4cffdea0cbfbd07fd138fa8
+        uses: oxc-project/seabed/actions/criterion@e8d7d26903d4ddd5146af05fa7adb3f4125132e8
         with:
           benchmarks: ${{ steps.build.outputs.benches }}
-          tools: inscount valgrind memory
+          tools: inscount valgrind memory size

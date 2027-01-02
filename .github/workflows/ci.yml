@@ -33,6 +33,9 @@ jobs:
   test-wasm32-unknown-unknown:
     name: Check wasm32-unknown-unknown
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Authenticates the Seabed upload.
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
 
@@ -63,3 +66,11 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
           pnpm run test
+
+      # `pnpm run build` above is the same build `release-wasm.yml` publishes.
+      - name: Track wasm package size with Seabed
+        uses: oxc-project/seabed/actions/size@e5cf7b2bdb10e717f4cffdea0cbfbd07fd138fa8
+        with:
+          files: |
+            json_strip_comments_wasm_bg.wasm=npm/json_strip_comments_wasm_bg.wasm
+            json_strip_comments_wasm.js=npm/json_strip_comments_wasm.js
