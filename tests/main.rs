@@ -656,7 +656,7 @@ fn assert_same_as_by_byte(json: &[u8]) {
 // Blocks of 64 bytes are scanned at once: move everything over their borders.
 #[test]
 fn all_offsets_in_a_block() {
-    let parts: [&[u8]; 22] = [
+    let parts: [&[u8]; 23] = [
         b"[1,]",
         b"[1, \n\t\r\x0C ]",
         b"[1,,]",
@@ -672,6 +672,7 @@ fn all_offsets_in_a_block() {
         b"[1,# ]\n/**/ ]",
         b"[1 /x,]",
         br#"["\\",]"#,
+        br#"["\n", "\n\"",]"#,
         br#"["\\\"",]"#,
         br#"[\"",]",]"#,
         br#"{"a": ",]", "b": "//",}"#,

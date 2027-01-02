@@ -71,7 +71,8 @@ impl Block for Sse2 {
 
     #[inline(always)]
     unsafe fn splat(byte: u8) -> Self {
-        Self([splat(byte); 4])
+        // SAFETY: SSE2 is part of x86_64.
+        Self([unsafe { _mm_set1_epi8(i8::from_ne_bytes([byte])) }; 4])
     }
 
     #[inline(always)]
@@ -172,46 +173,19 @@ impl Block for Avx2 {
     }
 }
 
+/// Position of the quote that ends the string whose opening quote is at `start`, if it is one of
+/// the next 16 bytes and there is no backslash before it.
 #[inline]
-fn splat(byte: u8) -> __m128i {
-    // SAFETY: SSE2 is part of x86_64.
-    unsafe { _mm_set1_epi8(i8::from_ne_bytes([byte])) }
-}
-
-#[inline]
-fn equal(bytes: __m128i, byte: u8) -> __m128i {
-    // SAFETY: SSE2 is part of x86_64.
-    unsafe { _mm_cmpeq_epi8(bytes, splat(byte)) }
-}
-
-/// Loads the first 16 bytes, if there are as many.
-#[inline]
-fn load(bytes: &[u8]) -> Option<__m128i> {
-    let bytes = bytes.first_chunk::<16>()?;
+pub fn short_string_end(buf: &[u8], start: usize) -> Option<usize> {
+    let block = buf[start + 1..].first_chunk::<16>()?;
     // SAFETY: SSE2 is part of x86_64, and the unaligned load reads 16 bytes.
-    Some(unsafe { _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()) })
-}
-
-/// The bits of two bytes in a vector.
-#[inline]
-fn either(bytes: __m128i, first: u8, second: u8) -> u32 {
-    // SAFETY: SSE2 is part of x86_64.
-    unsafe { _mm_movemask_epi8(_mm_or_si128(equal(bytes, first), equal(bytes, second))) as u32 }
-}
-
-/// Whether there is a comment before the first string.
-#[inline]
-fn starts_with_comment(bytes: __m128i) -> bool {
-    let comment = either(bytes, b'/', b'#');
-    comment != 0 && comment.trailing_zeros() < either(bytes, b'"', b'"').trailing_zeros()
-}
-
-/// The length of the string whose first byte after the quote is the first of `bytes`, if it is
-/// less than 16 and the string has no escapes.
-#[inline]
-pub fn short_string(bytes: &[u8]) -> Option<usize> {
-    let length = either(load(bytes)?, b'"', b'\\').trailing_zeros() as usize;
-    (length < 16 && bytes[length] == b'"').then_some(length)
+    let quote = unsafe {
+        let block = _mm_loadu_si128(block.as_ptr().cast::<__m128i>());
+        _mm_movemask_epi8(_mm_cmpeq_epi8(block, _mm_set1_epi8(b'"' as i8)))
+    };
+    // The first quote ends the string, unless it is escaped.
+    let before = start + quote.trailing_zeros() as usize;
+    (quote != 0 && buf[before] != b'\\').then_some(before + 1)
 }
 
 /// The bytes after an odd number of backslashes, and whether the byte after the block is one.
@@ -231,16 +205,6 @@ fn escaped(backslash: u64) -> (u64, bool) {
 // Not inlined, as it would take registers from the byte by byte loop.
 #[inline(never)]
 pub fn scan(buf: &mut [u8], start: usize, pending_comma: Option<usize>) -> Stop {
-    // Scanning a block is not worth it for the few bytes before a comment.
-    if load(&buf[start..]).is_some_and(starts_with_comment) {
-        return Stop { position: start, state: Top, pending_comma, pause: true };
-    }
-    scan_with_features(buf, start, pending_comma)
-}
-
-// Not inlined, so that `scan` has nothing to save when it returns early.
-#[inline(never)]
-fn scan_with_features(buf: &mut [u8], start: usize, pending_comma: Option<usize>) -> Stop {
     let mut stop = if is_x86_feature_detected!("avx2")
         && is_x86_feature_detected!("pclmulqdq")
         && is_x86_feature_detected!("bmi1")

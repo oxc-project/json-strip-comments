@@ -158,27 +158,42 @@ pub fn strip_slice(s: &mut [u8]) -> Result<()> {
     strip_buf(&mut Top, s)
 }
 
-/// Bytes that end a run of [`Top`] state bytes.
-static TOP_SPECIAL: [bool; 256] = {
-    let mut table = [false; 256];
-    table[b'"' as usize] = true;
-    table[b'/' as usize] = true;
-    table[b'#' as usize] = true;
-    table[b',' as usize] = true;
-    table
+/// Flag in [`BYTES`]: ends a run of [`Top`] state bytes.
+const SPECIAL: u8 = 1;
+/// Flag in [`BYTES`]: the same bytes as [`u8::is_ascii_whitespace`]. Looking them up keeps the
+/// compiler from merging the loop that skips them with the `match` after it, which is slower.
+const WHITESPACE: u8 = 2;
+
+/// The flags of each byte. A short input has to load all it uses into the cache first: with one
+/// table for both flags, aligned to the cache lines, that is two lines for all of ASCII.
+#[repr(align(64))]
+struct Bytes([u8; 256]);
+
+static BYTES: Bytes = {
+    let mut table = [0; 256];
+    table[b'"' as usize] = SPECIAL;
+    table[b'/' as usize] = SPECIAL;
+    table[b'#' as usize] = SPECIAL;
+    table[b',' as usize] = SPECIAL;
+    table[b' ' as usize] = WHITESPACE;
+    table[b'\t' as usize] = WHITESPACE;
+    table[b'\n' as usize] = WHITESPACE;
+    table[b'\x0C' as usize] = WHITESPACE;
+    table[b'\r' as usize] = WHITESPACE;
+    Bytes(table)
 };
 
-/// The same bytes as [`u8::is_ascii_whitespace`]. A table keeps the compiler from merging the loop
-/// that skips them with the `match` after it, which makes the loop slower.
-static WHITESPACE: [bool; 256] = {
-    let mut table = [false; 256];
-    table[b' ' as usize] = true;
-    table[b'\t' as usize] = true;
-    table[b'\n' as usize] = true;
-    table[b'\x0C' as usize] = true;
-    table[b'\r' as usize] = true;
-    table
-};
+/// Whether a comment starts within 16 bytes, before any string or comma. Scanning a block is not
+/// worth it for the few bytes before it.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn is_near_comment(buf: &[u8], mut i: usize) -> bool {
+    let end = buf.len().min(i + 16);
+    while i < end && BYTES.0[buf[i] as usize] & SPECIAL == 0 {
+        i += 1;
+    }
+    matches!(buf.get(i), Some(b'/' | b'#'))
+}
 
 fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
     let len = buf.len();
@@ -200,6 +215,11 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
     while i < len {
         match s {
             #[cfg(target_arch = "x86_64")]
+            TopScan if is_near_comment(buf, i) => {
+                s = Top;
+                scan_from = i + block::SIZE;
+            }
+            #[cfg(target_arch = "x86_64")]
             TopScan => {
                 let stop = block::scan(buf, i, pending_comma);
                 i = stop.position;
@@ -211,7 +231,7 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
             }
             Top => {
                 if let Some(comma) = pending_comma {
-                    while i < len && WHITESPACE[buf[i] as usize] {
+                    while i < len && BYTES.0[buf[i] as usize] & WHITESPACE != 0 {
                         i += 1;
                     }
                     if i == len {
@@ -234,7 +254,7 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
                         _ => pending_comma = None,
                     }
                 }
-                while i < len && !TOP_SPECIAL[buf[i] as usize] {
+                while i < len && BYTES.0[buf[i] as usize] & SPECIAL == 0 {
                     i += 1;
                 }
                 if i == len {
@@ -245,8 +265,8 @@ fn strip_buf(state: &mut State, buf: &mut [u8]) -> Result<()> {
                         s = InString;
                         // Most strings are shorter than what it takes to call `memchr2`.
                         #[cfg(target_arch = "x86_64")]
-                        if let Some(length) = block::short_string(&buf[i + 1..]) {
-                            i += 1 + length;
+                        if let Some(end) = block::short_string_end(buf, i) {
+                            i = end;
                             s = Top;
                         }
                     }
