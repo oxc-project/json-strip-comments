@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.4](https://github.com/oxc-project/json-strip-comments/compare/json-strip-comments-v3.1.3...json-strip-comments-v3.1.4) - 2027-01-02
+
+### Other
+
+- scan JSON outside of comments 64 bytes at a time ([#247](https://github.com/oxc-project/json-strip-comments/pull/247))
+- add copyright information to LICENSE ([#246](https://github.com/oxc-project/json-strip-comments/pull/246))
+- *(benchmark)* replace CodSpeed with Seabed's Valgrind cycle estimates ([#238](https://github.com/oxc-project/json-strip-comments/pull/238))
+- *(benchmark)* count instructions with Seabed ([#235](https://github.com/oxc-project/json-strip-comments/pull/235))
+
 ## [3.1.3](https://github.com/oxc-project/json-strip-comments/compare/json-strip-comments-v3.1.2...json-strip-comments-v3.1.3) - 2026-11-14
 
 ### Other
